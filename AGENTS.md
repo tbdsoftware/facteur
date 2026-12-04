@@ -21,6 +21,24 @@ Write all code in English: identifiers, comments, commit messages, and route fol
 
 Keep comments to a minimum, defaulting to none, anywhere. Well-named identifiers and small functions/files make the *what* self-evident; only comment a *why* that isn't obvious from the code (a non-obvious constraint, a workaround for a specific bug or library quirk, an invariant a future edit could easily break). Don't narrate what the next line does, and don't restate what something visibly already is (a `// trash icon` above a constant named `trashIcon`). If deleting a comment would leave a future reader no worse off, don't write it.
 
+### Git branches
+
+A PR's branch is named `<type>/<subject>`, with one of three types:
+
+- `feat/`: a new feature, or a change of behavior users see.
+- `bugfix/`: a bug fix.
+- `tech/`: everything else: refactoring, dependency bumps, CI, tooling, docs, conventions.
+
+`<subject>` says what the branch is about: the ticket's reference when there is one (GitHub issue number, Jira key, ...), optionally followed by a few kebab-case words (`feat/PAIGE-42-invoice-export`, `bugfix/123-login-redirect`); with no ticket, a short kebab-case description of what the PR does (`tech/upgrade-ruby-3-4`).
+
+- Never another prefix (`claude/`, `worktree-`, `fix/`, `feature/`, ...) and never a generated name (a tool's random words or hash suffix, like `claude/brave-otter-f558aa`). A branch that a tool or an agent created under such a name is renamed before its first push: `git branch -m <type>/<subject>`.
+- Already pushed, with an open PR: rename it on GitHub, which keeps the PR (`gh api -X POST repos/<owner>/<repo>/branches/<old>/rename -f new_name=<new>`), then locally `git branch -m <new>` and `git branch -u origin/<new>`.
+- Dependabot's own `dependabot/...` branches are the only exception.
+
+### Git history
+
+Never a merge commit in a PR's branch or any other development branch: never `git merge <base>`, `git pull` without `--rebase`, GitHub's "Update branch" merge button, nor `gh pr update-branch` without `--rebase`. A branch behind its base, or conflicting with it, is rebased on it (`git fetch && git rebase origin/<base>`, conflicts resolved commit by commit), then pushed with `git push --force-with-lease`, never a plain `--force`. This holds for agents and automated fixes too, whatever their own default.
+
 ## Rails backend
 
 ### Ruby style
@@ -94,7 +112,8 @@ One-off database operations (locally or against a deployed environment) are rake
 ## Deployment (Kubernetes)
 
 - Each app has its own GitHub Actions pipeline: build the Docker image, push it to Scaleway Container Registry, run pending migrations through a one-off `kubectl` Job (backend), then `kubectl set image` on the existing Deployment.
-- **CD only ever bumps the image tag (`kubectl set image`). It never `kubectl apply`s the Deployment/Service/Ingress manifests.** The manifests under `deployment/` are the source of truth for the spec, but applying them is a one-off manual step per environment. **If you edit a manifest, run `kubectl apply -f <that file>` yourself after merging**, or the cluster silently keeps the old spec. This is deliberate: an automatic apply would revert manual incident fixes and widen every push's blast radius to the whole spec.
+- **CD only ever bumps the image tag (`kubectl set image`). It never `kubectl apply`s the Deployment/Service/Ingress manifests.** The manifests under `deployment/` are the source of truth for the spec, but applying them is a one-off manual step per environment. **If you edit a manifest, run `.tbds/bin/kube_apply <that file>` yourself after merging**, or the cluster silently keeps the old spec. This is deliberate: an automatic apply would revert manual incident fixes and widen every push's blast radius to the whole spec.
+- **Never `kubectl apply -f` a Deployment manifest as is**: its `image:` is a placeholder CI never pushes (`<app>:latest`), so the pods would roll onto a stale or missing image. `.tbds/bin/kube_apply` keeps each Deployment's live images, prints the diff and asks before applying (`--manifest-images` to apply a third-party image bump, e.g. Redis).
 - `spec.selector.matchLabels` is immutable on an existing Deployment: match the live value exactly, or delete and recreate the Deployment.
 - Runtime secrets come from a Kubernetes Secret, never through GitHub Actions.
 - **Developers' kubeconfigs hold contexts for several clients' clusters. Always run `kubectl config current-context` before any `kubectl` command** and confirm it's the TBDS cluster (named `admin@k8s-tbds` or `k8s-tbds-<id>` depending on the machine). `kubectl` never asks for confirmation.

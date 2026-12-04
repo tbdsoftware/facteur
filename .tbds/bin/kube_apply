@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Applies Kubernetes manifests on the TBDS cluster while keeping each Deployment's live images:
+# a manifest's `image:` is a placeholder CI never pushes (CI only runs `kubectl set image`), so a
+# plain `kubectl apply -f` would roll the pods onto a stale or missing image.
+set -euo pipefail
+
+usage() {
+  cat >&2 <<USAGE
+usage: $(basename "$0") [-n NAMESPACE] [-y] [--manifest-images] FILE...
+
+  -n NAMESPACE        default: default
+  -y                  apply without asking (the diff is still printed)
+  --manifest-images   apply the images written in the manifests too (e.g. a Redis version bump)
+USAGE
+  exit 1
+}
+
+namespace=default
+assume_yes=false
+manifest_images=false
+files=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -n) namespace="${2:?}"; shift 2 ;;
+    -y) assume_yes=true; shift ;;
+    --manifest-images) manifest_images=true; shift ;;
+    -h|--help|-*) usage ;;
+    *) files+=("$1"); shift ;;
+  esac
+done
+[[ ${#files[@]} -gt 0 ]] || usage
+
+context=$(kubectl config get-contexts -o name | grep -E '^(admin@k8s-tbds|k8s-tbds-.+)$' | head -n 1 || true)
+if [[ -z "$context" ]]; then
+  echo "No TBDS kube context found (admin@k8s-tbds or k8s-tbds-<id>)." >&2
+  exit 1
+fi
+kube=(kubectl --context "$context" -n "$namespace")
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+render_document() {
+  local document="$1" object pair
+  local live_images=()
+  if ! $manifest_images; then
+    while IFS= read -r object; do
+      [[ "$object" == deployment.apps/* ]] || continue
+      while IFS= read -r pair; do
+        [[ -n "$pair" ]] && live_images+=("$pair")
+      done < <("${kube[@]}" get "$object" -o jsonpath='{range .spec.template.spec.initContainers[*]}{.name}={.image}{"\n"}{end}{range .spec.template.spec.containers[*]}{.name}={.image}{"\n"}{end}')
+    done < <("${kube[@]}" get -f "$document" -o name --ignore-not-found)
+  fi
+
+  if [[ ${#live_images[@]} -gt 0 ]]; then
+    echo "keeping the live images: ${live_images[*]}" >&2
+    "${kube[@]}" set image --local -f "$document" -o yaml "${live_images[@]}"
+  else
+    cat "$document"
+  fi
+}
+
+for file in "${files[@]}"; do
+  echo "== $file"
+  rm -f "$work"/document-* "$work/rendered.yml"
+  # `set image --local` refuses a file holding anything but pod templates, so each YAML document is rendered alone.
+  awk -v prefix="$work/document-" 'BEGIN { n = 0 } /^---/ { n++; next } { print > (prefix n) }' "$file"
+  for document in "$work"/document-*; do
+    grep -qE '^[a-zA-Z]' "$document" || continue
+    render_document "$document" >> "$work/rendered.yml"
+    echo "---" >> "$work/rendered.yml"
+  done
+
+  status=0
+  "${kube[@]}" diff -f "$work/rendered.yml" || status=$?
+  if [[ $status -eq 0 ]]; then
+    echo "no change"
+    continue
+  elif [[ $status -ne 1 ]]; then
+    exit "$status"
+  fi
+
+  if ! $assume_yes; then
+    read -r -p "Apply $file on $context/$namespace? [y/N] " answer || answer=""
+    [[ "$answer" == [yY] ]] || { echo "skipped"; continue; }
+  fi
+  "${kube[@]}" apply -f "$work/rendered.yml"
+done
