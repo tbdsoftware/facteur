@@ -52,9 +52,15 @@ render_document() {
     done < <("${kube[@]}" get -f "$document" -o name --ignore-not-found)
   fi
 
+  local rendered=""
   if [[ ${#live_images[@]} -gt 0 ]]; then
     echo "keeping the live images: ${live_images[*]}" >&2
-    "${kube[@]}" set image --local -f "$document" -o yaml "${live_images[@]}"
+    rendered=$("${kube[@]}" set image --local -f "$document" -o yaml "${live_images[@]}")
+  fi
+  # `set image --local` prints nothing when the manifest already holds the live images
+  # (e.g. a third-party image), which would silently drop every other change.
+  if [[ -n "$rendered" ]]; then
+    printf '%s\n' "$rendered"
   else
     cat "$document"
   fi
